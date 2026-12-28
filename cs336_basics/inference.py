@@ -11,9 +11,36 @@ from typing import List
 
 from cs336_basics.tokenization.tokenizer import Tokenizer
 from cs336_basics.layers.transformer import Transformer
+from cs336_basics.layers.transformer import TransformerKVCache
 from cs336_basics.layers.utils import softmax
 
 app = typer.Typer()
+
+def sample_next_token(next_token_logits: torch.Tensor, temperature: float, top_p: float) -> int:
+    next_token_proba = softmax(next_token_logits / temperature, dim=0)
+    assert next_token_proba.ndim == 1
+
+    # Nucleus sampling
+    if top_p != 1.0:
+        sorted_proba, sorted_indices = torch.sort(next_token_proba, descending=True)
+        cumulative_proba = torch.cumsum(sorted_proba, dim=0)
+
+        # Select tokens with cum_p >= top_p but at least one token
+        selector = torch.cat(
+            [
+                torch.ones_like(cumulative_proba[:1], dtype=torch.bool),
+                cumulative_proba[:-1] < top_p,
+            ]
+        )
+
+        # Zero out and renormalize
+        next_token_proba[sorted_indices[~selector]] = 0.0
+        next_token_proba /= next_token_proba.sum()
+
+    next_token_distribution = Categorical(probs=next_token_proba)
+    next_token_sample = int(next_token_distribution.sample().item())
+
+    return next_token_sample
 
 
 def complete_tokens(
@@ -23,6 +50,7 @@ def complete_tokens(
     temperature: float,
     top_p: float,
     max_length: int,
+    use_kv_cache: bool = False,
 ) -> List[int]:
     model.eval()
 
@@ -30,36 +58,33 @@ def complete_tokens(
     end_of_text_token_generated = False
 
     with torch.inference_mode():
+        model_device = next(model.parameters()).device
+        kv_cache = TransformerKVCache(model, batch_size=1) if use_kv_cache else None
+
         while not end_of_text_token_generated and len(result) < max_length:
-            context_tokens_tensor = torch.tensor(
-                result[-model.context_length:],
-                dtype=torch.int64,
-                device=next(model.parameters()).device
-            )
+            position = 0
 
-            next_token_logits = model(context_tokens_tensor.unsqueeze(0))[0, -1, :]
-            next_token_proba = softmax(next_token_logits / temperature, dim=0)
-            assert next_token_proba.ndim == 1
+            if kv_cache:
+                if kv_cache.is_full:
+                    kv_cache.reset()
 
-            # Nucleus sampling
-            if top_p != 1.0:
-                sorted_proba, sorted_indices = torch.sort(next_token_proba, descending=True)
-                cumulative_proba = torch.cumsum(sorted_proba, dim=0)
+                position = kv_cache.position
 
-                # Select tokens with cum_p >= top_p but at least one token
-                selector = torch.cat(
-                    [
-                        torch.ones_like(cumulative_proba[:1], dtype=torch.bool),
-                        cumulative_proba[:-1] < top_p,
-                    ]
-                )
+            # On prefill or cache reset we need to feed full context window of tokens to populate KV cache
+            # Otherwise we can stream the next token and reuse KV cache of already stored tokens
+            # TODO:
+            #  in current implementation it only makes sense until context window is not full
+            #  after that it will always reset and prefill cache with all context_length previous tokens again and again
+            #  as a solution we can use Sliding Window Attention + Rolling KVCache of some fixed size (like Mistral 7B)
+            #  then casual mask will be not triangular but window_size diagonal and KV cache can be rolled to the left
+            #  as soon as needed - it will correspond to training procedure exactly then
+            context_tokens = result[-model.context_length:] if position == 0 else [result[-1]]
 
-                # Zero out and renormalize
-                next_token_proba[sorted_indices[~selector]] = 0.0
-                next_token_proba /= next_token_proba.sum()
+            context_tokens_tensor = torch.tensor(context_tokens, dtype=torch.int64, device=model_device)
+            context_tokens_tensor = context_tokens_tensor.unsqueeze(0)
 
-            next_token_distribution = Categorical(probs=next_token_proba)
-            next_token_sample = int(next_token_distribution.sample().item())
+            next_token_logits = model(context_tokens_tensor, kv_cache=kv_cache)[0, -1, :]
+            next_token_sample = sample_next_token(next_token_logits, temperature, top_p)
 
             result.append(next_token_sample)
             end_of_text_token_generated = next_token_sample == end_of_text_token_idx

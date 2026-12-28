@@ -9,6 +9,7 @@ from cs336_basics.layers.embedding import Embedding
 from cs336_basics.layers.normalization import RMSNorm
 from cs336_basics.layers.rope import RotaryPositionalEmbedding
 from cs336_basics.layers.attention import MultiHeadSelfAttention
+from cs336_basics.layers.attention import KVCache
 from cs336_basics.layers.feed_forward_swiglu import SwiGLU
 from cs336_basics.layers.utils import get_token_positions_for
 
@@ -32,16 +33,57 @@ class TransformerBlock(nn.Module):
             module.reset_parameters()
 
     def forward(
-        self, x: Float[torch.Tensor, "batch seq_len d_model"],
+        self,
+        x: Float[torch.Tensor, "batch seq_len d_model"],
         token_positions: Int[torch.Tensor, "batch seq_len"] | None = None,
+        kv_cache: KVCache | None = None,
     ) -> Float[torch.Tensor, "batch seq_len d_model"]:
         if token_positions is None:
             token_positions = get_token_positions_for(x)
 
-        x = x + self.mha(self.norm_1(x), token_positions)
+        x = x + self.mha(self.norm_1(x), token_positions, kv_cache=kv_cache)
         x = x + self.swiglu(self.norm_2(x))
 
         return x
+
+
+class TransformerKVCache(nn.Module):
+    def __init__(self, model: "Transformer", batch_size: int) -> None:
+        super().__init__()
+        assert len(model.layers) > 0
+        assert batch_size > 0
+
+        self.context_length = model.context_length
+        self.layers_cache = nn.ModuleList(
+            [
+                KVCache.for_mha_module(
+                    target=transformer_layer.mha,
+                    batch_size=batch_size,
+                    max_seq_len=self.context_length,
+                    dtype=transformer_layer.mha.proj_weights.dtype,
+                    device=transformer_layer.mha.proj_weights.device,
+                )
+                for transformer_layer in model.layers
+            ]
+        )
+
+    @property
+    def position(self) -> int:
+        position = self.layers_cache[0].position
+        assert all(cache.position == position for cache in self.layers_cache)
+
+        return position
+
+    @property
+    def is_full(self) -> bool:
+        return self.position >= self.context_length
+
+    def for_layer(self, layer_idx: int) -> KVCache:
+        return self.layers_cache[layer_idx]
+
+    def reset(self) -> None:
+        for layer in self.layers_cache:
+            layer.reset()
 
 
 class Transformer(nn.Module):
@@ -83,12 +125,33 @@ class Transformer(nn.Module):
         self.out_norm = RMSNorm(d_model)
         self.out_linear = Linear(d_model, vocab_size)
 
-    def forward(self, tokens: Int[torch.Tensor, "batch seq_len"]) -> Float[torch.Tensor, "batch seq_len vocab_size"]:
-        x = self.embeddings(tokens)
-        x_positions = get_token_positions_for(x)
+    def forward(
+        self,
+        tokens: Int[torch.Tensor, "batch seq_len"],
+        kv_cache: TransformerKVCache | None = None,
+    ) -> Float[torch.Tensor, "batch seq_len vocab_size"]:
+        position = 0
+        seq_len = tokens.shape[-1]
 
-        for layer in self.layers:
-            x = layer(x, token_positions=x_positions)
+        # Important:
+        # when using KV cache token positions must be shifted
+        # otherwise each new incoming tokens slice will start from pos = 0 for RoPE
+        if kv_cache is not None:
+            assert not torch.is_grad_enabled()
+            assert len(kv_cache.layers_cache) == len(self.layers)
+            position = kv_cache.position
+
+        assert position + seq_len <= self.context_length
+
+        x = self.embeddings(tokens)
+        x_positions = get_token_positions_for(x) + position
+
+        for layer_idx, layer in enumerate(self.layers):
+            x = layer(
+                x,
+                token_positions=x_positions,
+                kv_cache=kv_cache.for_layer(layer_idx) if kv_cache is not None else None,
+            )
 
         # Final norm + logits of the next token for each input token
         # Note that casual masking happens in MultiHeadSelfAttention
