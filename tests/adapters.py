@@ -174,7 +174,7 @@ def run_multihead_self_attention(
                 (q_proj_weight, k_proj_weight, v_proj_weight),
                 dim=0,
             ),
-            "out_weight": o_proj_weight,
+            "out_weights": o_proj_weight,
         }
     )
 
